@@ -7,7 +7,7 @@ import re
 import traceback
 from pathlib import Path
 from typing import Dict, Optional
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import qrcode
 from aiogram import Bot, Dispatcher, F, Router
@@ -23,9 +23,11 @@ from aiogram.types import (
 )
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from PIL import Image
+from PIL import Image, ImageDraw
+from qrcode.image.styledpil import StyledPilImage
+from qrcode.image.styles.moduledrawers.pil import RoundedModuleDrawer
 
-# Настройка подробного логирования для Vercel Runtime Logs
+# Настройка логирования для Vercel Runtime Logs
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -201,6 +203,8 @@ BANKS_CONFIG = {
 BANKS_BY_SLUG = {data[0]: data for data in BANKS_CONFIG.values()}
 
 
+# --- ХРАНЕНИЕ ВРЕМЕННОГО НОМЕРА ТЕЛЕФОНА ---
+
 def load_custom_number() -> Optional[str]:
     if STATE_PATH.exists():
         try:
@@ -217,6 +221,8 @@ def save_custom_number(phone: Optional[str]) -> None:
     except Exception as e:
         logger.error(f"Ошибка записи {STATE_PATH}: {e}")
 
+
+# --- ЛОГИКА ELQR И TLV ---
 
 def get_enabled_banks():
     enabled = []
@@ -240,10 +246,15 @@ def crc16_ccitt_false(data: str) -> str:
 
 
 def extract_raw_payload(base_link_or_payload: str) -> str:
-    raw = base_link_or_payload.strip()
+    raw = base_link_or_payload.strip().strip('"').strip("'")
+    if "qr=" in raw:
+        parsed = urlparse(raw)
+        qs = parse_qs(parsed.query)
+        if "qr" in qs and qs["qr"]:
+            raw = qs["qr"][0]
     if "#" in raw:
         raw = raw.split("#", 1)[1]
-    return unquote(raw)
+    return unquote(raw).strip()
 
 
 def parse_tlv_block(tlv_str: str) -> Dict[str, str]:
@@ -313,36 +324,59 @@ def generate_elqr_payload(
     return body_with_crc + crc16_ccitt_false(body_with_crc)
 
 
+# --- ГЕНЕРАЦИЯ ЭСТЕТИЧНОГО QR-КОДА С БЕЙДЖЕМ ---
+
 def make_qr_image(data: str) -> bytes:
+    """Генерирует эстетичный QR-код со скругленными модулями и логотипом в бейдже."""
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_H,
-        box_size=14,
+        box_size=16,
         border=3,
     )
     qr.add_data(data)
     qr.make(fit=True)
 
-    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
+    qr_img = qr.make_image(
+        image_factory=StyledPilImage,
+        module_drawer=RoundedModuleDrawer(),
+    ).convert("RGBA")
 
     if LOGO_PATH.exists():
         try:
             logo = Image.open(LOGO_PATH).convert("RGBA")
+
             bbox = logo.getbbox()
             if bbox:
                 logo = logo.crop(bbox)
 
             qr_w, qr_h = qr_img.size
-            max_logo_size = int(qr_w * 0.23)
+
+            max_logo_size = int(qr_w * 0.22)
             logo.thumbnail((max_logo_size, max_logo_size), Image.Resampling.LANCZOS)
             logo_w, logo_h = logo.size
 
-            logo_x = (qr_w - logo_w) // 2
-            logo_y = (qr_h - logo_h) // 2
+            padding = int(max_logo_size * 0.14)
+            badge_w = logo_w + padding * 2
+            badge_h = logo_h + padding * 2
+            corner_radius = int(min(badge_w, badge_h) * 0.24)
 
-            white_bg = Image.new("RGBA", (logo_w, logo_h), (255, 255, 255, 255))
-            combined_logo = Image.alpha_composite(white_bg, logo)
-            qr_img.paste(combined_logo, (logo_x, logo_y))
+            badge = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(badge)
+            draw.rounded_rectangle(
+                [(0, 0), (badge_w - 1, badge_h - 1)],
+                radius=corner_radius,
+                fill=(255, 255, 255, 255),
+                outline=(226, 232, 240, 255),
+                width=max(2, qr_w // 250),
+            )
+
+            badge.alpha_composite(logo, (padding, padding))
+
+            badge_x = (qr_w - badge_w) // 2
+            badge_y = (qr_h - badge_h) // 2
+            qr_img.alpha_composite(badge, (badge_x, badge_y))
+
         except Exception as e:
             logger.error(f"Ошибка при наложении logo.png: {e}")
 
@@ -370,7 +404,7 @@ def is_allowed(message: Message) -> bool:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    logger.info(f"Получена команда /start от user_id={message.from_user.id if message.from_user else None}")
+    logger.info(f"Команда /start от user_id={message.from_user.id if message.from_user else None}")
     if not is_allowed(message):
         return
 
@@ -388,12 +422,11 @@ async def cmd_start(message: Message) -> None:
         f"🖼 <b>Логотип:</b> {logo_status}\n"
         f"🏦 <b>Активные банки ({len(enabled)}):</b> {bank_names}"
     )
-    logger.info("Ответ на /start успешно отправлен")
 
 
 @router.message(Command("number"))
 async def cmd_number(message: Message, command: CommandObject) -> None:
-    logger.info(f"Получена команда /number от user_id={message.from_user.id if message.from_user else None}")
+    logger.info(f"Команда /number от user_id={message.from_user.id if message.from_user else None}")
     if not is_allowed(message):
         return
 
@@ -436,7 +469,7 @@ async def cmd_number(message: Message, command: CommandObject) -> None:
 @router.message(F.text)
 async def handle_amount(message: Message, base_url: str = "") -> None:
     user_id = message.from_user.id if message.from_user else None
-    logger.info(f"Получено текстовое сообщение '{message.text}' от user_id={user_id}")
+    logger.info(f"Сообщение '{message.text}' от user_id={user_id}")
     if not is_allowed(message):
         return
 
@@ -469,8 +502,6 @@ async def handle_amount(message: Message, base_url: str = "") -> None:
         return
 
     resolved_base_url = (PUBLIC_URL or base_url).rstrip("/")
-    logger.info(f"Генерация QR на сумму {amount}, base_url={resolved_base_url}")
-
     qr_bytes = make_qr_image(payload)
     universal_url = f"https://pay.payqr.kg/#{payload}"
     amount_label = f"{amount:,.2f} сом".replace(",", " ") if amount > 0 else "Свободная сумма"
@@ -511,13 +542,11 @@ dp.include_router(router)
 
 @app.get("/")
 async def index():
-    logger.info("GET / запрос")
     return PlainTextResponse("ELQR Bot & Redirector is running on Vercel.")
 
 
 @app.get("/status")
 async def status(request: Request):
-    """Диагностический эндпоинт для проверки настроек Vercel и вебхука Telegram."""
     host = request.headers.get("host", "")
     info = {
         "bot_token_set": bool(BOT_TOKEN),
@@ -551,7 +580,6 @@ async def status(request: Request):
 @app.get("/set_webhook")
 async def set_webhook(request: Request):
     if not BOT_TOKEN:
-        logger.error("Попытка вызвать /set_webhook без BOT_TOKEN")
         return PlainTextResponse("BOT_TOKEN is not set", status_code=500)
 
     host = request.headers.get("host", "")
@@ -562,7 +590,6 @@ async def set_webhook(request: Request):
     try:
         await bot.set_webhook(url=webhook_url, secret_token=WEBHOOK_SECRET, drop_pending_updates=True)
         wh = await bot.get_webhook_info()
-        logger.info(f"Вебхук установлен на {webhook_url}. Статус: {wh}")
         return PlainTextResponse(
             f"Webhook set to: {webhook_url}\n"
             f"Last error: {wh.last_error_message or 'None'}"
@@ -576,14 +603,12 @@ async def set_webhook(request: Request):
 
 @app.post("/webhook")
 async def telegram_webhook(request: Request):
-    logger.info("POST /webhook: входящий запрос от Telegram")
     if not BOT_TOKEN:
-        logger.error("BOT_TOKEN не задан в Vercel!")
         return Response(status_code=500)
 
     secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
-        logger.warning(f"Неверный Secret Token! Получено: '{secret}', ожидалось: '{WEBHOOK_SECRET}'")
+        logger.warning(f"Неверный Secret Token: '{secret}'")
         return Response(status_code=403)
 
     host = request.headers.get("host", "")
@@ -592,7 +617,7 @@ async def telegram_webhook(request: Request):
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     try:
         data = await request.json()
-        logger.info(f"Payload от Telegram: update_id={data.get('update_id')}")
+        logger.info(f"Входящий update_id={data.get('update_id')}")
         update = Update.model_validate(data, context={"bot": bot})
         await dp.feed_update(bot, update, base_url=base_url)
     except Exception as e:
@@ -605,7 +630,6 @@ async def telegram_webhook(request: Request):
 
 @app.get("/pay", response_class=HTMLResponse)
 async def handle_bank_redirect(bank: str = "", qr: str = ""):
-    logger.info(f"GET /pay: bank={bank}")
     if bank not in BANKS_BY_SLUG or not qr:
         return HTMLResponse("Неверная ссылка оплаты", status_code=400)
 
