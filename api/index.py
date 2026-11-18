@@ -1,8 +1,10 @@
 import html
 import io
 import json
+import logging
 import os
 import re
+import traceback
 from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import quote, unquote
@@ -20,17 +22,24 @@ from aiogram.types import (
     Update,
 )
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from PIL import Image
+
+# Настройка подробного логирования для Vercel Runtime Logs
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("elqr_bot")
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 LOGO_PATH = ROOT_DIR / "logo.png"
 STATE_PATH = Path("/tmp/state.json")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-BASE_ELQR = os.getenv("BASE_ELQR", "")
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "elqr_secret_token")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BASE_ELQR = os.getenv("BASE_ELQR", "").strip()
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "elqr_secret_token").strip()
 
 ALLOWED_USERS_RAW = os.getenv("ALLOWED_USERS", "").strip()
 ALLOWED_USERS = (
@@ -192,26 +201,22 @@ BANKS_CONFIG = {
 BANKS_BY_SLUG = {data[0]: data for data in BANKS_CONFIG.values()}
 
 
-# --- ХРАНЕНИЕ ВРЕМЕННОГО НОМЕРА ТЕЛЕФОНА ---
-
 def load_custom_number() -> Optional[str]:
     if STATE_PATH.exists():
         try:
             data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
             return data.get("phone")
-        except Exception:
-            return None
+        except Exception as e:
+            logger.error(f"Ошибка чтения {STATE_PATH}: {e}")
     return None
 
 
 def save_custom_number(phone: Optional[str]) -> None:
     try:
         STATE_PATH.write_text(json.dumps({"phone": phone}, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as e:
+        logger.error(f"Ошибка записи {STATE_PATH}: {e}")
 
-
-# --- ЛОГИКА ELQR И TLV ---
 
 def get_enabled_banks():
     enabled = []
@@ -270,8 +275,8 @@ def get_current_phone_from_base() -> str:
             sub_tags = parse_tlv_block(top_tags["32"])
             if "10" in sub_tags:
                 return sub_tags["10"]
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"Не удалось извлечь телефон из BASE_ELQR: {e}")
     return "не определен"
 
 
@@ -339,7 +344,7 @@ def make_qr_image(data: str) -> bytes:
             combined_logo = Image.alpha_composite(white_bg, logo)
             qr_img.paste(combined_logo, (logo_x, logo_y))
         except Exception as e:
-            print(f"Ошибка при наложении logo.png: {e}")
+            logger.error(f"Ошибка при наложении logo.png: {e}")
 
     final_img = qr_img.convert("RGB")
     buf = io.BytesIO()
@@ -354,13 +359,18 @@ router = Router()
 
 
 def is_allowed(message: Message) -> bool:
+    user_id = message.from_user.id if message.from_user else None
     if not ALLOWED_USERS:
         return True
-    return bool(message.from_user and message.from_user.id in ALLOWED_USERS)
+    allowed = user_id in ALLOWED_USERS
+    if not allowed:
+        logger.warning(f"Доступ запрещен для user_id={user_id}. Разрешенные: {ALLOWED_USERS}")
+    return allowed
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
+    logger.info(f"Получена команда /start от user_id={message.from_user.id if message.from_user else None}")
     if not is_allowed(message):
         return
 
@@ -378,10 +388,12 @@ async def cmd_start(message: Message) -> None:
         f"🖼 <b>Логотип:</b> {logo_status}\n"
         f"🏦 <b>Активные банки ({len(enabled)}):</b> {bank_names}"
     )
+    logger.info("Ответ на /start успешно отправлен")
 
 
 @router.message(Command("number"))
 async def cmd_number(message: Message, command: CommandObject) -> None:
+    logger.info(f"Получена команда /number от user_id={message.from_user.id if message.from_user else None}")
     if not is_allowed(message):
         return
 
@@ -422,7 +434,9 @@ async def cmd_number(message: Message, command: CommandObject) -> None:
 
 
 @router.message(F.text)
-async def handle_amount(message: Message, request: Request) -> None:
+async def handle_amount(message: Message, base_url: str = "") -> None:
+    user_id = message.from_user.id if message.from_user else None
+    logger.info(f"Получено текстовое сообщение '{message.text}' от user_id={user_id}")
     if not is_allowed(message):
         return
 
@@ -436,6 +450,7 @@ async def handle_amount(message: Message, request: Request) -> None:
         return
 
     if not BASE_ELQR:
+        logger.error("Переменная окружения BASE_ELQR пуста!")
         await message.answer("Ошибка: в переменных окружения Vercel не задан <code>BASE_ELQR</code>.")
         return
 
@@ -449,11 +464,12 @@ async def handle_amount(message: Message, request: Request) -> None:
             else payload
         )
     except Exception as e:
+        logger.error(f"Ошибка генерации ELQR payload: {e}\n{traceback.format_exc()}")
         await message.answer(f"Ошибка при разборе BASE_ELQR: <code>{e}</code>")
         return
 
-    # Определяем базовый URL автоматически из PUBLIC_URL или заголовков запроса Vercel
-    base_url = PUBLIC_URL or f"https://{request.headers.get('host', '')}".rstrip("/")
+    resolved_base_url = (PUBLIC_URL or base_url).rstrip("/")
+    logger.info(f"Генерация QR на сумму {amount}, base_url={resolved_base_url}")
 
     qr_bytes = make_qr_image(payload)
     universal_url = f"https://pay.payqr.kg/#{payload}"
@@ -470,7 +486,7 @@ async def handle_amount(message: Message, request: Request) -> None:
         if deeplink_tpl.startswith("https://"):
             bank_url = deeplink_tpl.format(payload=target_payload)
         else:
-            bank_url = f"{base_url}/pay?bank={slug}&qr={quote(target_payload)}"
+            bank_url = f"{resolved_base_url}/pay?bank={slug}&qr={quote(target_payload)}"
 
         row.append(InlineKeyboardButton(text=name, url=bank_url))
         if len(row) == 2:
@@ -483,49 +499,113 @@ async def handle_amount(message: Message, request: Request) -> None:
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons_rows)
     photo = BufferedInputFile(qr_bytes, filename=f"elqr_{int(amount)}.png")
     await message.answer_photo(photo=photo, caption=caption, reply_markup=keyboard)
+    logger.info(f"QR-код на {amount} успешно отправлен пользователю {user_id}")
 
 
-# --- FASTAPI APP (WEBHOOK + BANK REDIRECTOR) ---
+# --- FASTAPI APP (WEBHOOK + BANK REDIRECTOR + ДИАГНОСТИКА) ---
 
 app = FastAPI()
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if BOT_TOKEN else None
 dp = Dispatcher()
 dp.include_router(router)
 
 
 @app.get("/")
 async def index():
+    logger.info("GET / запрос")
     return PlainTextResponse("ELQR Bot & Redirector is running on Vercel.")
+
+
+@app.get("/status")
+async def status(request: Request):
+    """Диагностический эндпоинт для проверки настроек Vercel и вебхука Telegram."""
+    host = request.headers.get("host", "")
+    info = {
+        "bot_token_set": bool(BOT_TOKEN),
+        "bot_token_preview": f"{BOT_TOKEN[:8]}..." if len(BOT_TOKEN) > 8 else "EMPTY",
+        "base_elqr_set": bool(BASE_ELQR),
+        "public_url": PUBLIC_URL or f"auto: https://{host}",
+        "allowed_users": list(ALLOWED_USERS) if ALLOWED_USERS else "ALL",
+        "enabled_banks_count": len(get_enabled_banks()),
+        "logo_exists": LOGO_PATH.exists(),
+        "telegram_webhook_info": None,
+    }
+
+    if BOT_TOKEN:
+        bot = Bot(token=BOT_TOKEN)
+        try:
+            wh = await bot.get_webhook_info()
+            info["telegram_webhook_info"] = {
+                "url": wh.url,
+                "pending_update_count": wh.pending_update_count,
+                "last_error_date": str(wh.last_error_date) if wh.last_error_date else None,
+                "last_error_message": wh.last_error_message,
+            }
+        except Exception as e:
+            info["telegram_webhook_info"] = {"error": str(e)}
+        finally:
+            await bot.session.close()
+
+    return JSONResponse(content=info)
 
 
 @app.get("/set_webhook")
 async def set_webhook(request: Request):
-    if not bot:
+    if not BOT_TOKEN:
+        logger.error("Попытка вызвать /set_webhook без BOT_TOKEN")
         return PlainTextResponse("BOT_TOKEN is not set", status_code=500)
+
     host = request.headers.get("host", "")
     base_url = PUBLIC_URL or f"https://{host}"
     webhook_url = f"{base_url}/webhook"
-    await bot.set_webhook(url=webhook_url, secret_token=WEBHOOK_SECRET, drop_pending_updates=True)
-    return PlainTextResponse(f"Webhook successfully set to: {webhook_url}")
+
+    bot = Bot(token=BOT_TOKEN)
+    try:
+        await bot.set_webhook(url=webhook_url, secret_token=WEBHOOK_SECRET, drop_pending_updates=True)
+        wh = await bot.get_webhook_info()
+        logger.info(f"Вебхук установлен на {webhook_url}. Статус: {wh}")
+        return PlainTextResponse(
+            f"Webhook set to: {webhook_url}\n"
+            f"Last error: {wh.last_error_message or 'None'}"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка установки вебхука: {e}\n{traceback.format_exc()}")
+        return PlainTextResponse(f"Error setting webhook: {e}", status_code=500)
+    finally:
+        await bot.session.close()
 
 
 @app.post("/webhook")
 async def telegram_webhook(request: Request):
-    if not bot:
+    logger.info("POST /webhook: входящий запрос от Telegram")
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN не задан в Vercel!")
         return Response(status_code=500)
 
     secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+        logger.warning(f"Неверный Secret Token! Получено: '{secret}', ожидалось: '{WEBHOOK_SECRET}'")
         return Response(status_code=403)
 
-    data = await request.json()
-    update = Update.model_validate(data, context={"bot": bot})
-    await dp.feed_update(bot, update, request=request)
+    host = request.headers.get("host", "")
+    base_url = PUBLIC_URL or f"https://{host}"
+
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        data = await request.json()
+        logger.info(f"Payload от Telegram: update_id={data.get('update_id')}")
+        update = Update.model_validate(data, context={"bot": bot})
+        await dp.feed_update(bot, update, base_url=base_url)
+    except Exception as e:
+        logger.error(f"Критическая ошибка при обработке update: {e}\n{traceback.format_exc()}")
+    finally:
+        await bot.session.close()
+
     return Response(status_code=200)
 
 
 @app.get("/pay", response_class=HTMLResponse)
 async def handle_bank_redirect(bank: str = "", qr: str = ""):
+    logger.info(f"GET /pay: bank={bank}")
     if bank not in BANKS_BY_SLUG or not qr:
         return HTMLResponse("Неверная ссылка оплаты", status_code=400)
 
