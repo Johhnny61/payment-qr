@@ -1,4 +1,3 @@
-import asyncio
 import html
 import io
 import json
@@ -9,34 +8,29 @@ from typing import Dict, Optional
 from urllib.parse import quote, unquote
 
 import qrcode
-from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    Update,
 )
-from dotenv import load_dotenv
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from PIL import Image
 
-load_dotenv()
-
-BASE_DIR = Path(__file__).resolve().parent
-LOGO_PATH = BASE_DIR / "logo.png"
-STATE_PATH = BASE_DIR / "state.json"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+LOGO_PATH = ROOT_DIR / "logo.png"
+STATE_PATH = Path("/tmp/state.json")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 BASE_ELQR = os.getenv("BASE_ELQR", "")
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
-WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
-WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "elqr_secret_token")
 
 ALLOWED_USERS_RAW = os.getenv("ALLOWED_USERS", "").strip()
 ALLOWED_USERS = (
@@ -198,11 +192,7 @@ BANKS_CONFIG = {
 BANKS_BY_SLUG = {data[0]: data for data in BANKS_CONFIG.values()}
 
 
-class LogoUploadState(StatesGroup):
-    waiting_for_logo = State()
-
-
-# --- ХРАНЕНИЕ ТЕКУЩЕГО НОМЕРА ТЕЛЕФОНА ---
+# --- ХРАНЕНИЕ ВРЕМЕННОГО НОМЕРА ТЕЛЕФОНА ---
 
 def load_custom_number() -> Optional[str]:
     if STATE_PATH.exists():
@@ -215,10 +205,13 @@ def load_custom_number() -> Optional[str]:
 
 
 def save_custom_number(phone: Optional[str]) -> None:
-    STATE_PATH.write_text(json.dumps({"phone": phone}, ensure_ascii=False), encoding="utf-8")
+    try:
+        STATE_PATH.write_text(json.dumps({"phone": phone}, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
 
 
-# --- РАБОТА С ELQR И TLV ---
+# --- ЛОГИКА ELQR И TLV ---
 
 def get_enabled_banks():
     enabled = []
@@ -282,19 +275,24 @@ def get_current_phone_from_base() -> str:
     return "не определен"
 
 
-def generate_elqr_payload(base_elqr: str, amount_som: float, phone_override: Optional[str] = None) -> str:
+def generate_elqr_payload(
+    base_elqr: str,
+    amount_som: float,
+    phone_override: Optional[str] = None,
+    force_no_amount: bool = False,
+) -> str:
     raw = extract_raw_payload(base_elqr)
     clean_payload = re.sub(r"6304[0-9A-Fa-f]{4}$", "", raw)
     tags = parse_tlv_block(clean_payload)
 
     if phone_override and "32" in tags:
         sub_tags = parse_tlv_block(tags["32"])
-        sub_tags["10"] = phone_override
-        tags["32"] = build_tlv_block(sub_tags)
+        if "10" in sub_tags and len(sub_tags["10"]) == 12:
+            sub_tags["10"] = phone_override
+            tags["32"] = build_tlv_block(sub_tags)
 
-    if amount_som > 0:
+    if amount_som > 0 and not force_no_amount:
         tags["54"] = str(round(amount_som * 100))
-        tags["01"] = "12"
     else:
         tags.pop("54", None)
         tags["01"] = "11"
@@ -309,8 +307,6 @@ def generate_elqr_payload(base_elqr: str, amount_som: float, phone_override: Opt
     body_with_crc = body + "6304"
     return body_with_crc + crc16_ccitt_false(body_with_crc)
 
-
-# --- ГЕНЕРАЦИЯ QR С КРУПНЫМ ЛОГОТИПОМ ---
 
 def make_qr_image(data: str) -> bytes:
     qr = qrcode.QRCode(
@@ -327,26 +323,23 @@ def make_qr_image(data: str) -> bytes:
     if LOGO_PATH.exists():
         try:
             logo = Image.open(LOGO_PATH).convert("RGBA")
-
             bbox = logo.getbbox()
             if bbox:
                 logo = logo.crop(bbox)
 
             qr_w, qr_h = qr_img.size
-
-            max_logo_size = int(qr_w * 0.28)
+            max_logo_size = int(qr_w * 0.23)
             logo.thumbnail((max_logo_size, max_logo_size), Image.Resampling.LANCZOS)
             logo_w, logo_h = logo.size
 
             logo_x = (qr_w - logo_w) // 2
             logo_y = (qr_h - logo_h) // 2
 
-            alpha = logo.split()[3]
-            white_cutout = Image.new("RGBA", (logo_w, logo_h), (255, 255, 255, 255))
-            qr_img.paste(white_cutout, (logo_x, logo_y), mask=alpha)
-            qr_img.alpha_composite(logo, (logo_x, logo_y))
+            white_bg = Image.new("RGBA", (logo_w, logo_h), (255, 255, 255, 255))
+            combined_logo = Image.alpha_composite(white_bg, logo)
+            qr_img.paste(combined_logo, (logo_x, logo_y))
         except Exception as e:
-            print(f"Не удалось наложить logo.png: {e}")
+            print(f"Ошибка при наложении logo.png: {e}")
 
     final_img = qr_img.convert("RGB")
     buf = io.BytesIO()
@@ -355,18 +348,190 @@ def make_qr_image(data: str) -> bytes:
     return buf.getvalue()
 
 
-# --- ВЕБ-РЕДИРЕКТОР ДЛЯ ОТКРЫТИЯ БАНКОВ ---
+# --- TELEGRAM ROUTER ---
 
-async def handle_bank_redirect(request: web.Request) -> web.Response:
-    slug = request.query.get("bank", "")
-    payload = request.query.get("qr", "")
+router = Router()
 
-    if slug not in BANKS_BY_SLUG or not payload:
-        return web.Response(text="Неверная ссылка оплаты", status=400)
 
-    _, name, deeplink_tpl, ios_url, android_url = BANKS_BY_SLUG[slug]
-    target_deeplink = deeplink_tpl.format(payload=payload)
-    fallback_web = f"https://pay.payqr.kg/#{payload}"
+def is_allowed(message: Message) -> bool:
+    if not ALLOWED_USERS:
+        return True
+    return bool(message.from_user and message.from_user.id in ALLOWED_USERS)
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    if not is_allowed(message):
+        return
+
+    enabled = get_enabled_banks()
+    bank_names = ", ".join(b[1] for b in enabled) if enabled else "не выбраны"
+    current_phone = get_current_phone_from_base()
+    logo_status = "установлен ✅" if LOGO_PATH.exists() else "не найден в репозитории"
+
+    await message.answer(
+        "<b>Генератор ELQR-ссылок и QR-кодов</b>\n\n"
+        "• Отправьте сумму в сомах (например: <code>1500</code> или <code>250.50</code>).\n"
+        "• Отправьте <code>0</code> для QR со свободной суммой.\n"
+        "• Сменить номер получателя: <code>/number 996555555555</code>\n\n"
+        f"📱 <b>Текущий номер:</b> <code>{current_phone}</code>\n"
+        f"🖼 <b>Логотип:</b> {logo_status}\n"
+        f"🏦 <b>Активные банки ({len(enabled)}):</b> {bank_names}"
+    )
+
+
+@router.message(Command("number"))
+async def cmd_number(message: Message, command: CommandObject) -> None:
+    if not is_allowed(message):
+        return
+
+    arg = (command.args or "").strip()
+
+    if not arg:
+        current_phone = get_current_phone_from_base()
+        await message.answer(
+            f"📱 <b>Текущий номер для QR:</b> <code>{current_phone}</code>\n\n"
+            "Чтобы изменить, отправьте:\n"
+            "<code>/number 996555555555</code>\n\n"
+            "Чтобы вернуть исходный номер из настроек:\n"
+            "<code>/number reset</code>"
+        )
+        return
+
+    if arg.lower() == "reset":
+        save_custom_number(None)
+        current_phone = get_current_phone_from_base()
+        await message.answer(f"✅ Номер сброшен на исходный: <code>{current_phone}</code>")
+        return
+
+    digits = re.sub(r"\D", "", arg)
+    if len(digits) == 10 and digits.startswith("0"):
+        digits = "996" + digits[1:]
+    elif len(digits) == 9:
+        digits = "996" + digits
+
+    if not re.fullmatch(r"996\d{9}", digits):
+        await message.answer(
+            "❌ Неверный формат номера.\n"
+            "Введите номер в формате <code>996555555555</code> (12 цифр, начинается с 996)."
+        )
+        return
+
+    save_custom_number(digits)
+    await message.answer(f"✅ Номер получателя изменен на: <code>{digits}</code>")
+
+
+@router.message(F.text)
+async def handle_amount(message: Message, request: Request) -> None:
+    if not is_allowed(message):
+        return
+
+    text = message.text.strip().replace(" ", "").replace(",", ".")
+    try:
+        amount = float(text)
+        if amount < 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("Введите корректную сумму числом (например: <code>500</code> или <code>1250.50</code>).")
+        return
+
+    if not BASE_ELQR:
+        await message.answer("Ошибка: в переменных окружения Vercel не задан <code>BASE_ELQR</code>.")
+        return
+
+    try:
+        custom_phone = load_custom_number()
+        payload = generate_elqr_payload(BASE_ELQR, amount, phone_override=custom_phone)
+        is_mbank_c2c = "c2c.mbank.kg" in BASE_ELQR.lower()
+        bakai_payload = (
+            generate_elqr_payload(BASE_ELQR, 0, phone_override=custom_phone, force_no_amount=True)
+            if is_mbank_c2c
+            else payload
+        )
+    except Exception as e:
+        await message.answer(f"Ошибка при разборе BASE_ELQR: <code>{e}</code>")
+        return
+
+    # Определяем базовый URL автоматически из PUBLIC_URL или заголовков запроса Vercel
+    base_url = PUBLIC_URL or f"https://{request.headers.get('host', '')}".rstrip("/")
+
+    qr_bytes = make_qr_image(payload)
+    universal_url = f"https://pay.payqr.kg/#{payload}"
+    amount_label = f"{amount:,.2f} сом".replace(",", " ") if amount > 0 else "Свободная сумма"
+
+    enabled_banks = get_enabled_banks()
+    buttons_rows = [
+        [InlineKeyboardButton(text="🌐 Выбрать любой банк (payqr.kg)", url=universal_url)]
+    ]
+
+    row = []
+    for slug, name, deeplink_tpl, _, _ in enabled_banks:
+        target_payload = bakai_payload if slug == "bakai" else payload
+        if deeplink_tpl.startswith("https://"):
+            bank_url = deeplink_tpl.format(payload=target_payload)
+        else:
+            bank_url = f"{base_url}/pay?bank={slug}&qr={quote(target_payload)}"
+
+        row.append(InlineKeyboardButton(text=name, url=bank_url))
+        if len(row) == 2:
+            buttons_rows.append(row)
+            row = []
+    if row:
+        buttons_rows.append(row)
+
+    caption = f"💳 <b>Счёт на оплату: {amount_label}</b>"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons_rows)
+    photo = BufferedInputFile(qr_bytes, filename=f"elqr_{int(amount)}.png")
+    await message.answer_photo(photo=photo, caption=caption, reply_markup=keyboard)
+
+
+# --- FASTAPI APP (WEBHOOK + BANK REDIRECTOR) ---
+
+app = FastAPI()
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if BOT_TOKEN else None
+dp = Dispatcher()
+dp.include_router(router)
+
+
+@app.get("/")
+async def index():
+    return PlainTextResponse("ELQR Bot & Redirector is running on Vercel.")
+
+
+@app.get("/set_webhook")
+async def set_webhook(request: Request):
+    if not bot:
+        return PlainTextResponse("BOT_TOKEN is not set", status_code=500)
+    host = request.headers.get("host", "")
+    base_url = PUBLIC_URL or f"https://{host}"
+    webhook_url = f"{base_url}/webhook"
+    await bot.set_webhook(url=webhook_url, secret_token=WEBHOOK_SECRET, drop_pending_updates=True)
+    return PlainTextResponse(f"Webhook successfully set to: {webhook_url}")
+
+
+@app.post("/webhook")
+async def telegram_webhook(request: Request):
+    if not bot:
+        return Response(status_code=500)
+
+    secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+        return Response(status_code=403)
+
+    data = await request.json()
+    update = Update.model_validate(data, context={"bot": bot})
+    await dp.feed_update(bot, update, request=request)
+    return Response(status_code=200)
+
+
+@app.get("/pay", response_class=HTMLResponse)
+async def handle_bank_redirect(bank: str = "", qr: str = ""):
+    if bank not in BANKS_BY_SLUG or not qr:
+        return HTMLResponse("Неверная ссылка оплаты", status_code=400)
+
+    _, name, deeplink_tpl, ios_url, android_url = BANKS_BY_SLUG[bank]
+    target_deeplink = deeplink_tpl.format(payload=qr)
+    fallback_web = f"https://pay.payqr.kg/#{qr}"
 
     safe_name = html.escape(name)
     safe_deeplink = html.escape(target_deeplink, quote=True)
@@ -418,293 +583,4 @@ async def handle_bank_redirect(request: web.Request) -> web.Response:
   </script>
 </body>
 </html>"""
-    return web.Response(text=page, content_type="text/html")
-
-
-# --- TELEGRAM BOT ---
-
-router = Router()
-
-
-def is_allowed(message: Message) -> bool:
-    if not ALLOWED_USERS:
-        return True
-    return bool(message.from_user and message.from_user.id in ALLOWED_USERS)
-
-
-@router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
-    if not is_allowed(message):
-        return
-    await state.clear()
-
-    enabled = get_enabled_banks()
-    bank_names = ", ".join(b[1] for b in enabled) if enabled else "не выбраны"
-    current_phone = get_current_phone_from_base()
-    logo_status = "установлен ✅" if LOGO_PATH.exists() else "не загружен"
-
-    await message.answer(
-        "<b>Генератор ELQR-ссылок и QR-кодов</b>\n\n"
-        "• Отправьте сумму в сомах (например: <code>1500</code> или <code>250.50</code>).\n"
-        "• Отправьте <code>0</code> для QR со свободной суммой.\n"
-        "• Сменить номер получателя: <code>/number 996555555555</code>\n"
-        "• Загрузить логотип для QR: <code>/logo</code>\n\n"
-        f"📱 <b>Текущий номер:</b> <code>{current_phone}</code>\n"
-        f"🖼 <b>Логотип:</b> {logo_status}\n"
-        f"🏦 <b>Активные банки ({len(enabled)}):</b> {bank_names}"
-    )
-
-
-@router.message(Command("cancel"))
-async def cmd_cancel(message: Message, state: FSMContext) -> None:
-    if not is_allowed(message):
-        return
-    current_state = await state.get_state()
-    if current_state is None:
-        await message.answer("Нет активных действий для отмены.")
-        return
-    await state.clear()
-    await message.answer("❌ Действие отменено.")
-
-
-@router.message(Command("logo"))
-async def cmd_logo(message: Message, command: CommandObject, state: FSMContext) -> None:
-    if not is_allowed(message):
-        return
-
-    arg = (command.args or "").strip().lower()
-    if arg in ("delete", "remove", "reset"):
-        await state.clear()
-        if LOGO_PATH.exists():
-            LOGO_PATH.unlink()
-            await message.answer("🗑 Логотип удален. Теперь QR-коды будут генерироваться без него.")
-        else:
-            await message.answer("Логотип и так не установлен.")
-        return
-
-    await state.set_state(LogoUploadState.waiting_for_logo)
-    await message.answer(
-        "🖼 <b>Отправьте логотип в формате PNG</b>\n\n"
-        "💡 <i>Совет: отправляйте картинку <b>как файл (без сжатия)</b>, чтобы сохранился прозрачный фон.</i>\n\n"
-        "• Для удаления текущего логотипа: <code>/logo delete</code>\n"
-        "• Для отмены: <code>/cancel</code>"
-    )
-
-
-@router.message(LogoUploadState.waiting_for_logo, F.document)
-async def handle_logo_document(message: Message, bot: Bot, state: FSMContext) -> None:
-    if not is_allowed(message):
-        return
-
-    doc = message.document
-    if not doc:
-        return
-
-    mime = (doc.mime_type or "").lower()
-    filename = (doc.file_name or "").lower()
-
-    if mime != "image/png" and not filename.endswith(".png"):
-        await message.answer(
-            "❌ Нужен файл строго в формате <b>PNG</b> (<code>.png</code>).\n"
-            "Отправьте PNG-файл или введите <code>/cancel</code> для отмены."
-        )
-        return
-
-    buf = io.BytesIO()
-    await bot.download(doc, destination=buf)
-    buf.seek(0)
-
-    try:
-        img = Image.open(buf)
-        img.verify()  # Проверяем, что файл не битый
-        buf.seek(0)
-        img = Image.open(buf).convert("RGBA")
-        img.save(LOGO_PATH, format="PNG")
-    except Exception as e:
-        await message.answer(f"❌ Не удалось прочитать изображение: <code>{e}</code>")
-        return
-
-    await state.clear()
-
-    # Генерируем тестовый QR-код, чтобы сразу показать результат
-    sample_data = generate_elqr_payload(BASE_ELQR, 0, phone_override=load_custom_number()) if BASE_ELQR else "ELQR_TEST"
-    qr_bytes = make_qr_image(sample_data)
-    photo = BufferedInputFile(qr_bytes, filename="logo_preview.png")
-
-    await message.answer_photo(
-        photo=photo,
-        caption="✅ <b>Логотип обновлен!</b> Вот как теперь выглядит ваш QR-код.",
-    )
-
-
-@router.message(LogoUploadState.waiting_for_logo, F.photo)
-async def handle_logo_photo(message: Message, bot: Bot, state: FSMContext) -> None:
-    if not is_allowed(message):
-        return
-
-    # Если пользователь отправил картинку как обычное фото (сжатое), всё равно принимаем и конвертируем в PNG
-    photo_obj = message.photo[-1]
-    buf = io.BytesIO()
-    await bot.download(photo_obj, destination=buf)
-    buf.seek(0)
-
-    try:
-        img = Image.open(buf).convert("RGBA")
-        img.save(LOGO_PATH, format="PNG")
-    except Exception as e:
-        await message.answer(f"❌ Не удалось обработать фото: <code>{e}</code>")
-        return
-
-    await state.clear()
-
-    sample_data = generate_elqr_payload(BASE_ELQR, 0, phone_override=load_custom_number()) if BASE_ELQR else "ELQR_TEST"
-    qr_bytes = make_qr_image(sample_data)
-    preview = BufferedInputFile(qr_bytes, filename="logo_preview.png")
-
-    await message.answer_photo(
-        photo=preview,
-        caption=(
-            "✅ <b>Логотип сохранен!</b>\n"
-            "<i>Примечание: вы отправили сжатое фото (без прозрачности). Если нужен прозрачный фон, отправьте файл через /logo как «Документ».</i>"
-        ),
-    )
-
-
-@router.message(LogoUploadState.waiting_for_logo)
-async def handle_logo_invalid(message: Message) -> None:
-    if not is_allowed(message):
-        return
-    await message.answer(
-        "Пожалуйста, отправьте изображение в формате <b>PNG</b> (файлом или фото) либо напишите <code>/cancel</code>."
-    )
-
-
-@router.message(Command("number"))
-async def cmd_number(message: Message, command: CommandObject, state: FSMContext) -> None:
-    if not is_allowed(message):
-        return
-    await state.clear()
-
-    arg = (command.args or "").strip()
-
-    if not arg:
-        current_phone = get_current_phone_from_base()
-        await message.answer(
-            f"📱 <b>Текущий номер для QR:</b> <code>{current_phone}</code>\n\n"
-            "Чтобы изменить, отправьте:\n"
-            "<code>/number 996555555555</code>\n\n"
-            "Чтобы вернуть исходный номер из .env:\n"
-            "<code>/number reset</code>"
-        )
-        return
-
-    if arg.lower() == "reset":
-        save_custom_number(None)
-        current_phone = get_current_phone_from_base()
-        await message.answer(f"✅ Номер сброшен на исходный из .env: <code>{current_phone}</code>")
-        return
-
-    digits = re.sub(r"\D", "", arg)
-    if len(digits) == 10 and digits.startswith("0"):
-        digits = "996" + digits[1:]
-    elif len(digits) == 9:
-        digits = "996" + digits
-
-    if not re.fullmatch(r"996\d{9}", digits):
-        await message.answer(
-            "❌ Неверный формат номера.\n"
-            "Введите номер в формате <code>996555555555</code> (12 цифр, начинается с 996)."
-        )
-        return
-
-    save_custom_number(digits)
-    await message.answer(f"✅ Номер получателя изменен на: <code>{digits}</code>")
-
-
-@router.message(F.text)
-async def handle_amount(message: Message) -> None:
-    if not is_allowed(message):
-        return
-
-    text = message.text.strip().replace(" ", "").replace(",", ".")
-    try:
-        amount = float(text)
-        if amount < 0:
-            raise ValueError
-    except ValueError:
-        await message.answer("Введите корректную сумму числом (например: <code>500</code> или <code>1250.50</code>).")
-        return
-
-    if not BASE_ELQR:
-        await message.answer("Ошибка: в файле <code>.env</code> не задан параметр <code>BASE_ELQR</code>.")
-        return
-
-    try:
-        custom_phone = load_custom_number()
-        payload = generate_elqr_payload(BASE_ELQR, amount, phone_override=custom_phone)
-    except Exception as e:
-        await message.answer(f"Ошибка при разборе BASE_ELQR: <code>{e}</code>")
-        return
-
-    universal_url = f"https://pay.payqr.kg/#{payload}"
-    qr_bytes = make_qr_image(payload)
-    amount_label = f"{amount:,.2f} сом".replace(",", " ") if amount > 0 else "Свободная сумма"
-
-    enabled_banks = get_enabled_banks()
-    buttons_rows = [
-        [InlineKeyboardButton(text="🌐 Выбрать любой банк (payqr.kg)", url=universal_url)]
-    ]
-
-    if PUBLIC_URL:
-        row = []
-        for slug, name, deeplink_tpl, _, _ in enabled_banks:
-            if deeplink_tpl.startswith("https://"):
-                bank_url = deeplink_tpl.format(payload=payload)
-            else:
-                bank_url = f"{PUBLIC_URL}/pay?bank={slug}&qr={quote(payload)}"
-
-            row.append(InlineKeyboardButton(text=name, url=bank_url))
-            if len(row) == 2:
-                buttons_rows.append(row)
-                row = []
-        if row:
-            buttons_rows.append(row)
-    else:
-        for slug, name, deeplink_tpl, _, _ in enabled_banks:
-            if deeplink_tpl.startswith("https://"):
-                bank_url = deeplink_tpl.format(payload=payload)
-                buttons_rows.append([InlineKeyboardButton(text=name, url=bank_url)])
-
-    caption = f"💳 <b>Счёт на оплату: {amount_label}</b>"
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons_rows)
-    photo = BufferedInputFile(qr_bytes, filename=f"elqr_{int(amount)}.png")
-    await message.answer_photo(photo=photo, caption=caption, reply_markup=keyboard)
-
-
-async def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в .env")
-
-    app = web.Application()
-    app.router.add_get("/pay", handle_bank_redirect)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, WEB_HOST, WEB_PORT)
-    await site.start()
-    print(f"Веб-редиректор запущен на http://{WEB_HOST}:{WEB_PORT}/pay")
-
-    bot = Bot(
-        token=BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await runner.cleanup()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    return HTMLResponse(content=page)
