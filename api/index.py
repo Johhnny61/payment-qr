@@ -43,7 +43,9 @@ BASE_ELQR = os.getenv("BASE_ELQR", "").strip()
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "elqr_secret_token").strip()
 
-# Удалять ли тег 59 (ФИО получателя) из межбанковского ELQR
+UNIVERSAL_QR_PREFIX = "https://pay.payqr.kg/#{payload}"
+
+# Удалять ли тег 59 (ФИО получателя)
 STRIP_MERCHANT_NAME = os.getenv("STRIP_MERCHANT_NAME", "true").strip().lower() in (
     "1",
     "true",
@@ -230,7 +232,7 @@ def save_custom_number(phone: Optional[str]) -> None:
         logger.error(f"Ошибка записи {STATE_PATH}: {e}")
 
 
-# --- ЛОГИКА МЕЖБАНКОВСКОГО ELQR И TLV ---
+# --- ЛОГИКА ELQR И TLV ---
 
 def get_enabled_banks():
     enabled = []
@@ -242,7 +244,7 @@ def get_enabled_banks():
 
 
 def calc_elqr_crc16(body_with_6304: str) -> str:
-    """Стандартная контрольная сумма ELQR / EMV QR: CRC-16/CCITT-FALSE по строке с '6304'."""
+    """Контрольная сумма ELQR / EMV QR: CRC-16/CCITT-FALSE по строке с '6304'."""
     crc = 0xFFFF
     for byte in body_with_6304.encode("utf-8"):
         crc ^= byte << 8
@@ -263,7 +265,9 @@ def extract_raw_payload(base_link_or_payload: str) -> str:
             raw = qs["qr"][0]
     if "#" in raw:
         raw = raw.split("#", 1)[1]
-    return unquote(raw).strip()
+    raw = unquote(raw).strip()
+    raw = re.sub(r"^https?://(?=000201)", "", raw)
+    return raw
 
 
 def parse_tlv_block(tlv_str: str) -> Dict[str, str]:
@@ -350,7 +354,7 @@ def generate_elqr_payload(
 # --- ГЕНЕРАЦИЯ ЭСТЕТИЧНОГО QR-КОДА С БЕЙДЖЕМ ---
 
 def make_qr_image(data: str) -> bytes:
-    """Генерирует QR-код с чистым ELQR-payload и логотипом в бейдже."""
+    """Генерирует QR-код с универсальной ссылкой pay.payqr.kg и логотипом в бейдже."""
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_H,
@@ -437,7 +441,7 @@ async def cmd_start(message: Message) -> None:
     logo_status = "установлен ✅" if LOGO_PATH.exists() else "не найден в репозитории"
 
     await message.answer(
-        "<b>Генератор межбанковских ELQR-кодов</b>\n\n"
+        "<b>Генератор ELQR-ссылок и QR-кодов</b>\n\n"
         "• Отправьте сумму в сомах (например: <code>1500</code> или <code>250.50</code>).\n"
         "• Отправьте <code>0</code> для QR со свободной суммой.\n"
         "• Сменить номер получателя: <code>/number 996555555555</code>\n\n"
@@ -522,9 +526,9 @@ async def handle_amount(message: Message, base_url: str = "") -> None:
         return
 
     resolved_base_url = (PUBLIC_URL or base_url).rstrip("/")
-    # В картинку QR-кода зашиваем чистый ELQR payload без префикса URL
-    qr_bytes = make_qr_image(payload)
-    universal_url = f"https://pay.payqr.kg/#{payload}"
+    universal_url = UNIVERSAL_QR_PREFIX.format(payload=payload)
+    # В картинку QR-кода зашиваем универсальную ссылку pay.payqr.kg
+    qr_bytes = make_qr_image(universal_url)
     amount_label = f"{amount:,.2f} сом".replace(",", " ") if amount > 0 else "Свободная сумма"
 
     enabled_banks = get_enabled_banks()
@@ -551,7 +555,7 @@ async def handle_amount(message: Message, base_url: str = "") -> None:
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons_rows)
     photo = BufferedInputFile(qr_bytes, filename=f"elqr_{int(amount)}.png")
     await message.answer_photo(photo=photo, caption=caption, reply_markup=keyboard)
-    logger.info(f"ELQR на {amount} успешно отправлен пользователю {user_id}")
+    logger.info(f"QR-код на {amount} успешно отправлен пользователю {user_id}")
 
 
 # --- FASTAPI APP (WEBHOOK + BANK REDIRECTOR + ДИАГНОСТИКА) ---
@@ -657,7 +661,7 @@ async def handle_bank_redirect(bank: str = "", qr: str = ""):
 
     _, name, deeplink_tpl, ios_url, android_url = BANKS_BY_SLUG[bank]
     target_deeplink = deeplink_tpl.format(payload=qr)
-    fallback_web = f"https://pay.payqr.kg/#{qr}"
+    fallback_web = UNIVERSAL_QR_PREFIX.format(payload=qr)
 
     safe_name = html.escape(name)
     safe_deeplink = html.escape(target_deeplink, quote=True)
