@@ -44,6 +44,8 @@ BASE_ELQR = os.getenv("BASE_ELQR", "").strip()
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "elqr_secret_token").strip()
 
+QR_WEB_PREFIX = "https://app.mbank.kg/qr/#{payload}"
+
 ALLOWED_USERS_RAW = os.getenv("ALLOWED_USERS", "").strip()
 ALLOWED_USERS = (
     {int(uid.strip()) for uid in ALLOWED_USERS_RAW.split(",") if uid.strip().isdigit()}
@@ -259,15 +261,38 @@ def parse_tlv_block(tlv_str: str) -> Dict[str, str]:
     while i < len(tlv_str):
         tag = tlv_str[i : i + 2]
         length = int(tlv_str[i + 2 : i + 4])
-        value = tlv_str[i + 4 : i + 4 + length]
-        tags[tag] = value
-        i += 4 + length
+        if i + 4 + length <= len(tlv_str) and (
+            i + 4 + length == len(tlv_str)
+            or re.match(r"^\d{2}\d{2}", tlv_str[i + 4 + length :])
+        ):
+            tags[tag] = tlv_str[i + 4 : i + 4 + length]
+            i += 4 + length
+            continue
+
+        j = i + 4 + length
+        while j <= len(tlv_str):
+            raw_val = tlv_str[i + 4 : j]
+            if len(unquote_plus(raw_val)) == length:
+                if j == len(tlv_str) or re.match(r"^\d{2}\d{2}", tlv_str[j:]):
+                    tags[tag] = raw_val
+                    i = j
+                    break
+            j += 1
+        else:
+            value = tlv_str[i + 4 : i + 4 + length]
+            tags[tag] = value
+            i += 4 + length
     return tags
 
 
 def build_tlv_block(tags: Dict[str, str], keys_order=None) -> str:
     keys = keys_order if keys_order is not None else list(tags.keys())
-    return "".join(f"{tag}{len(tags[tag]):02d}{tags[tag]}" for tag in keys)
+    parts = []
+    for tag in keys:
+        val = tags[tag]
+        decoded_len = len(unquote_plus(val))
+        parts.append(f"{tag}{decoded_len:02d}{val}")
+    return "".join(parts)
 
 
 def get_current_phone_from_base() -> str:
@@ -296,6 +321,9 @@ def generate_elqr_payload(
     raw = extract_raw_payload(base_elqr)
     clean_payload = re.sub(r"6304[0-9A-Za-z]{4}$", "", raw)
     tags = parse_tlv_block(clean_payload)
+
+    # Убираем тег 59 (ФИО / имя получателя)
+    tags.pop("59", None)
 
     if phone_override and "32" in tags:
         sub_tags = parse_tlv_block(tags["32"])
@@ -499,12 +527,12 @@ async def handle_amount(message: Message, base_url: str = "") -> None:
 
     resolved_base_url = (PUBLIC_URL or base_url).rstrip("/")
     qr_bytes = make_qr_image(payload)
-    universal_url = f"https://pay.payqr.kg/#{payload}"
+    universal_url = QR_WEB_PREFIX.format(payload=payload)
     amount_label = f"{amount:,.2f} сом".replace(",", " ") if amount > 0 else "Свободная сумма"
 
     enabled_banks = get_enabled_banks()
     buttons_rows = [
-        [InlineKeyboardButton(text="🌐 Выбрать любой банк (payqr.kg)", url=universal_url)]
+        [InlineKeyboardButton(text="🌐 Открыть в MBANK (app.mbank.kg)", url=universal_url)]
     ]
 
     row = []
@@ -631,7 +659,7 @@ async def handle_bank_redirect(bank: str = "", qr: str = ""):
 
     _, name, deeplink_tpl, ios_url, android_url = BANKS_BY_SLUG[bank]
     target_deeplink = deeplink_tpl.format(payload=qr)
-    fallback_web = f"https://pay.payqr.kg/#{qr}"
+    fallback_web = QR_WEB_PREFIX.format(payload=qr)
 
     safe_name = html.escape(name)
     safe_deeplink = html.escape(target_deeplink, quote=True)
