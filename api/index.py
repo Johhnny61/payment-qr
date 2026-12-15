@@ -1,3 +1,4 @@
+import hashlib
 import html
 import io
 import json
@@ -7,7 +8,7 @@ import re
 import traceback
 from pathlib import Path
 from typing import Dict, Optional
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, unquote_plus, urlparse
 
 import qrcode
 from aiogram import Bot, Dispatcher, F, Router
@@ -233,16 +234,11 @@ def get_enabled_banks():
     return enabled
 
 
-def crc16_ccitt_false(data: str) -> str:
-    crc = 0xFFFF
-    for byte in data.encode("utf-8"):
-        crc ^= byte << 8
-        for _ in range(8):
-            if crc & 0x8000:
-                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-            else:
-                crc = (crc << 1) & 0xFFFF
-    return f"{crc:04X}"
+def calc_qr_suffix(payload_with_6304: str) -> str:
+    """Вычисляет последние 4 hex-символа SHA-256 от раскодированной строки без 6304."""
+    decoded = unquote_plus(payload_with_6304)
+    without_6304 = decoded[:-4] if decoded.endswith("6304") else decoded
+    return hashlib.sha256(without_6304.encode("utf-8")).hexdigest().lower()[-4:]
 
 
 def extract_raw_payload(base_link_or_payload: str) -> str:
@@ -254,7 +250,7 @@ def extract_raw_payload(base_link_or_payload: str) -> str:
             raw = qs["qr"][0]
     if "#" in raw:
         raw = raw.split("#", 1)[1]
-    return unquote(raw).strip()
+    return raw.strip()
 
 
 def parse_tlv_block(tlv_str: str) -> Dict[str, str]:
@@ -279,8 +275,8 @@ def get_current_phone_from_base() -> str:
     if custom:
         return custom
     try:
-        raw = extract_raw_payload(BASE_ELQR)
-        clean = re.sub(r"6304[0-9A-Fa-f]{4}$", "", raw)
+        raw = unquote(extract_raw_payload(BASE_ELQR))
+        clean = re.sub(r"6304[0-9A-Za-z]{4}$", "", raw)
         top_tags = parse_tlv_block(clean)
         if "32" in top_tags:
             sub_tags = parse_tlv_block(top_tags["32"])
@@ -298,7 +294,7 @@ def generate_elqr_payload(
     force_no_amount: bool = False,
 ) -> str:
     raw = extract_raw_payload(base_elqr)
-    clean_payload = re.sub(r"6304[0-9A-Fa-f]{4}$", "", raw)
+    clean_payload = re.sub(r"6304[0-9A-Za-z]{4}$", "", raw)
     tags = parse_tlv_block(clean_payload)
 
     if phone_override and "32" in tags:
@@ -320,8 +316,8 @@ def generate_elqr_payload(
         ordered_keys.insert(idx_53 + 1, "54")
 
     body = build_tlv_block(tags, ordered_keys)
-    body_with_crc = body + "6304"
-    return body_with_crc + crc16_ccitt_false(body_with_crc)
+    body_with_marker = body + "6304"
+    return body_with_marker + calc_qr_suffix(body_with_marker)
 
 
 # --- ГЕНЕРАЦИЯ ЭСТЕТИЧНОГО QR-КОДА С БЕЙДЖЕМ ---
