@@ -1,3 +1,4 @@
+import hashlib
 import html
 import io
 import json
@@ -7,7 +8,7 @@ import re
 import traceback
 from pathlib import Path
 from typing import Dict, Optional
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, unquote_plus, urlparse
 
 import qrcode
 from aiogram import Bot, Dispatcher, F, Router
@@ -45,7 +46,7 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "elqr_secret_token").strip()
 
 UNIVERSAL_QR_PREFIX = "https://pay.payqr.kg/#{payload}"
 
-# Удалять ли тег 59 (ФИО получателя)
+# Удалять ли тег 59 (ФИО / имя получателя)
 STRIP_MERCHANT_NAME = os.getenv("STRIP_MERCHANT_NAME", "true").strip().lower() in (
     "1",
     "true",
@@ -232,7 +233,7 @@ def save_custom_number(phone: Optional[str]) -> None:
         logger.error(f"Ошибка записи {STATE_PATH}: {e}")
 
 
-# --- ЛОГИКА ELQR И TLV ---
+# --- ЛОГИКА TLV И КОНТРОЛЬНОГО ХВОСТА (SHA-256) ---
 
 def get_enabled_banks():
     enabled = []
@@ -243,17 +244,18 @@ def get_enabled_banks():
     return enabled
 
 
-def calc_elqr_crc16(body_with_6304: str) -> str:
-    """Контрольная сумма ELQR / EMV QR: CRC-16/CCITT-FALSE по строке с '6304'."""
-    crc = 0xFFFF
-    for byte in body_with_6304.encode("utf-8"):
-        crc ^= byte << 8
-        for _ in range(8):
-            if crc & 0x8000:
-                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-            else:
-                crc = (crc << 1) & 0xFFFF
-    return f"{crc:04X}"
+def calc_qr_suffix(payload_with_6304: str) -> str:
+    """
+    Алгоритм из разбора с Mega:
+    1. unquote_plus по строке (включая маркер 6304)
+    2. отбрасываем маркер '6304' в конце ([:-4])
+    3. кодируем в UTF-8 байты
+    4. берём последние 4 hex-символа SHA-256 в нижнем регистре
+    """
+    decoded = unquote_plus(payload_with_6304)
+    without_6304 = decoded[:-4] if decoded.endswith("6304") else decoded
+    digest = hashlib.sha256(without_6304.encode("utf-8")).hexdigest().lower()
+    return digest[-4:]
 
 
 def extract_raw_payload(base_link_or_payload: str) -> str:
@@ -265,7 +267,7 @@ def extract_raw_payload(base_link_or_payload: str) -> str:
             raw = qs["qr"][0]
     if "#" in raw:
         raw = raw.split("#", 1)[1]
-    raw = unquote(raw).strip()
+    raw = raw.strip()
     raw = re.sub(r"^https?://(?=000201)", "", raw)
     return raw
 
@@ -276,15 +278,39 @@ def parse_tlv_block(tlv_str: str) -> Dict[str, str]:
     while i < len(tlv_str):
         tag = tlv_str[i : i + 2]
         length = int(tlv_str[i + 2 : i + 4])
-        value = tlv_str[i + 4 : i + 4 + length]
-        tags[tag] = value
-        i += 4 + length
+        if i + 4 + length <= len(tlv_str) and (
+            i + 4 + length == len(tlv_str)
+            or re.match(r"^\d{2}\d{2}", tlv_str[i + 4 + length :])
+        ):
+            tags[tag] = tlv_str[i + 4 : i + 4 + length]
+            i += 4 + length
+            continue
+
+        # Поддержка URL-encoded значений, длина которых задана по декодированному тексту (например тег 34 / 59)
+        j = i + 4 + length
+        while j <= len(tlv_str):
+            raw_val = tlv_str[i + 4 : j]
+            if len(unquote_plus(raw_val)) == length:
+                if j == len(tlv_str) or re.match(r"^\d{2}\d{2}", tlv_str[j:]):
+                    tags[tag] = raw_val
+                    i = j
+                    break
+            j += 1
+        else:
+            value = tlv_str[i + 4 : i + 4 + length]
+            tags[tag] = value
+            i += 4 + length
     return tags
 
 
 def build_tlv_block(tags: Dict[str, str], keys_order=None) -> str:
     keys = keys_order if keys_order is not None else list(tags.keys())
-    return "".join(f"{tag}{len(tags[tag]):02d}{tags[tag]}" for tag in keys)
+    parts = []
+    for tag in keys:
+        val = tags[tag]
+        decoded_len = len(unquote_plus(val))
+        parts.append(f"{tag}{decoded_len:02d}{val}")
+    return "".join(parts)
 
 
 def get_current_phone_from_base() -> str:
@@ -292,8 +318,8 @@ def get_current_phone_from_base() -> str:
     if custom:
         return custom
     try:
-        raw = extract_raw_payload(BASE_ELQR)
-        clean = re.sub(r"6304[0-9A-Fa-f]{4}$", "", raw)
+        raw = unquote(extract_raw_payload(BASE_ELQR))
+        clean = re.sub(r"6304[0-9A-Za-z]{4}$", "", raw)
         top_tags = parse_tlv_block(clean)
         for tag_id, val in top_tags.items():
             if tag_id.isdigit() and 26 <= int(tag_id) <= 51:
@@ -315,7 +341,7 @@ def generate_elqr_payload(
     force_no_amount: bool = False,
 ) -> str:
     raw = extract_raw_payload(base_elqr)
-    clean_payload = re.sub(r"6304[0-9A-Fa-f]{4}$", "", raw)
+    clean_payload = re.sub(r"6304[0-9A-Za-z]{4}$", "", raw)
     tags = parse_tlv_block(clean_payload)
 
     if STRIP_MERCHANT_NAME:
@@ -348,7 +374,7 @@ def generate_elqr_payload(
 
     body = build_tlv_block(tags, ordered_keys)
     body_with_6304 = body + "6304"
-    return body_with_6304 + calc_elqr_crc16(body_with_6304)
+    return body_with_6304 + calc_qr_suffix(body_with_6304)
 
 
 # --- ГЕНЕРАЦИЯ ЭСТЕТИЧНОГО QR-КОДА С БЕЙДЖЕМ ---
@@ -527,7 +553,6 @@ async def handle_amount(message: Message, base_url: str = "") -> None:
 
     resolved_base_url = (PUBLIC_URL or base_url).rstrip("/")
     universal_url = UNIVERSAL_QR_PREFIX.format(payload=payload)
-    # В картинку QR-кода зашиваем универсальную ссылку pay.payqr.kg
     qr_bytes = make_qr_image(universal_url)
     amount_label = f"{amount:,.2f} сом".replace(",", " ") if amount > 0 else "Свободная сумма"
 
